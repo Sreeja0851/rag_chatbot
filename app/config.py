@@ -1,0 +1,69 @@
+"""Central settings, all overridable with environment variables (or a .env file)."""
+import os
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
+
+def _bool(name: str, default: bool) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
+
+
+# Server
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "7860"))
+
+# Storage
+DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
+UPLOAD_DIR = DATA_DIR / "uploads"
+CHROMA_DIR = DATA_DIR / "chroma"
+CHATS_DB = DATA_DIR / "chats.db"  # chat list + message history
+
+
+def _browser_secret() -> str:
+    """Key that encrypts each browser's saved chat list. Must stay the same across restarts,
+    otherwise browsers can't read their chat list after the server restarts."""
+    if os.getenv("BROWSER_SECRET"):
+        return os.environ["BROWSER_SECRET"]
+    import secrets
+
+    path = DATA_DIR / ".browser_secret"
+    if not path.exists():
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(secrets.token_hex(16))
+    return path.read_text().strip()
+
+
+BROWSER_SECRET = _browser_secret()
+
+# Chunking
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
+
+# Models
+EMBED_MODEL = os.getenv("EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+RERANK_MODEL = os.getenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+USE_RERANKER = _bool("USE_RERANKER", True)
+
+# Retrieval
+RETRIEVE_K = int(os.getenv("RETRIEVE_K", "20"))  # candidates pulled from the vector DB
+TOP_K = int(os.getenv("TOP_K", "5"))  # chunks sent to the LLM (after reranking)
+# For broad questions (summary / review / "is it good?") the whole document is sent, up to this many characters.
+MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "12000"))
+
+# LLM (Ollama)
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "300"))
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
+LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", "8192"))
+
+SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".docx"}
+
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+CHROMA_DIR.mkdir(parents=True, exist_ok=True)
