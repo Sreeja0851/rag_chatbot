@@ -46,11 +46,31 @@ def is_broad_question(question: str) -> bool:
 
 class RAGPipeline:
     def __init__(self):
-        self.embedder = Embedder()
-        self.reranker = Reranker() if config.USE_RERANKER else None
+        # Models load on first use (first upload / question), so opening the page stays fast.
+        self._embedder: Embedder | None = None
+        self._reranker: Reranker | None = None
         self.llm = get_llm()
         self._stores: dict[str, VectorStore] = {}
         self._lock = threading.Lock()
+        self._model_lock = threading.Lock()
+
+    @property
+    def embedder(self) -> Embedder:
+        if self._embedder is None:
+            with self._model_lock:
+                if self._embedder is None:
+                    self._embedder = Embedder()
+        return self._embedder
+
+    @property
+    def reranker(self) -> Reranker | None:
+        if not config.USE_RERANKER:
+            return None
+        if self._reranker is None:
+            with self._model_lock:
+                if self._reranker is None:
+                    self._reranker = Reranker()
+        return self._reranker
 
     # ---------- per-chat resources ----------
     def store_for(self, chat_id: str) -> VectorStore:

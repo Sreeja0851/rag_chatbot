@@ -15,7 +15,45 @@ from app import chat_store, config
 from app.api import save_upload
 from app.rag_pipeline import get_pipeline
 
-EMPTY_HINT = "### 👋 Upload a file to start\nEach chat has its own files. Questions only search the files in this chat."
+EMPTY_HINT = "### New chat"
+
+# Shown inside the empty chat box (like the start screen of ChatGPT / Gemini).
+WELCOME = """
+<div style="max-width: 640px; margin: 0 auto; text-align: left;">
+
+## 👋 Chat with your documents
+
+Upload a file and ask questions about it. Answers come **only from your files**, with sources you can check.
+
+**1. Upload.** Drop a PDF, Word (.docx), TXT or Markdown file in the box above. It is indexed automatically.
+
+**2. Ask.** Type a question below, for example *"What is the notice period?"* or *"Is this resume good?"*
+
+**3. Check.** Numbers like **[1]** show which passage the answer came from. Open **Sources** under the chat to read it.
+
+💡 Each chat keeps its own files. Use **➕ New chat** for a different topic, or upload several files to one chat to compare them.
+</div>
+"""
+
+READY = """
+<div style="max-width: 640px; margin: 0 auto;">
+
+## ✅ Ready
+Ask anything about **{files}**. Pick a suggestion below or type your own question.
+</div>
+"""
+
+SINGLE_FILE_EXAMPLES = ["Summarize this document", "What are the key points?", "Is this document good? How can it be improved?"]
+MULTI_FILE_EXAMPLES = ["Summarize each file", "Compare the files", "What are the main differences between them?"]
+
+
+def _welcome(docs: list[str]):
+    """Placeholder text and clickable example questions for an empty chat."""
+    if not docs:
+        return WELCOME, None
+    names = ", ".join(docs[:3]) + (f" and {len(docs) - 3} more" if len(docs) > 3 else "")
+    examples = MULTI_FILE_EXAMPLES if len(docs) > 1 else SINGLE_FILE_EXAMPLES
+    return READY.format(files=names), [{"text": q} for q in examples]
 MAX_CHAT_ROWS = 30  # most recent chats shown in the sidebar
 MAX_FILE_ROWS = 15  # files shown per chat
 
@@ -59,16 +97,18 @@ def _chat_view(chat_id: str | None):
     """Title, messages, citations and sources box for one chat."""
     chat = chat_store.get_chat(chat_id) if chat_id else None
     if chat is None:
-        return EMPTY_HINT, [], "", gr.Accordion(label="Sources")
+        placeholder, examples = _welcome([])
+        return EMPTY_HINT, gr.Chatbot(value=[], placeholder=placeholder, examples=examples), "", gr.Accordion(label="Sources")
     messages = chat_store.get_messages(chat_id)
     history = [{"role": m["role"], "content": m["content"]} for m in messages]
     last = next((m for m in reversed(messages) if m["role"] == "assistant"), None)
     cites = last["citations"] if last else []
-    has_docs = bool(get_pipeline().documents(chat_id))
-    title = f"### {chat['title']}" if has_docs or messages else EMPTY_HINT
+    docs = list(get_pipeline().documents(chat_id))
+    title = f"### {chat['title']}" if docs or messages else EMPTY_HINT
+    placeholder, examples = _welcome(docs)
     return (
         title,
-        history,
+        gr.Chatbot(value=history, placeholder=placeholder, examples=examples),
         _format_citations(cites),
         gr.Accordion(label=_sources_label(cites, last["mode"] if last else None)),
     )
@@ -209,6 +249,11 @@ def respond(message, chat_id, owned):
     return *_all(chat_id, owned, status), ""
 
 
+def ask_example(chat_id, owned, evt: gr.SelectData):
+    """A suggested question in the empty chat was clicked."""
+    return respond(evt.value["text"], chat_id, owned)
+
+
 # ---------- layout ----------
 def build_ui() -> gr.Blocks:
     with gr.Blocks(title="Document QA Bot") as demo:
@@ -231,14 +276,13 @@ def build_ui() -> gr.Blocks:
                         chat_open.append(gr.Button("", variant="secondary", size="sm", scale=1))
                         chat_del.append(gr.Button("🗑", size="sm", variant="secondary", scale=0, min_width=44))
                     chat_rows.append(row)
-                gr.Markdown("<small>API docs: [/docs](/docs)</small>")
 
             # Main area: files strip on top, chat below
             with gr.Column(scale=4):
                 title = gr.Markdown(EMPTY_HINT)
                 with gr.Row():
                     files = gr.File(
-                        label="Upload documents",
+                        label="Upload documents (indexed automatically)",
                         file_count="multiple",
                         file_types=sorted(config.SUPPORTED_EXTENSIONS),
                         type="filepath",
@@ -246,7 +290,6 @@ def build_ui() -> gr.Blocks:
                         scale=3,
                     )
                     with gr.Column(scale=2):
-                        index_btn = gr.Button("Index documents", variant="primary")
                         status = gr.Markdown()
                         no_files = gr.Markdown("<small>No files in this chat yet.</small>")
                         for _ in range(MAX_FILE_ROWS):
@@ -255,7 +298,7 @@ def build_ui() -> gr.Blocks:
                                 file_del.append(gr.Button("🗑", size="sm", variant="secondary", scale=0, min_width=44))
                             file_rows.append(row)
 
-                chatbot = gr.Chatbot(label="Chat", height=480)
+                chatbot = gr.Chatbot(label="Chat", height=480, placeholder=WELCOME)
                 with gr.Row():
                     question = gr.Textbox(
                         placeholder="Ask a question about this chat's files…", show_label=False, scale=5
@@ -279,7 +322,9 @@ def build_ui() -> gr.Blocks:
             chat_del[i].click(lambda cur, own, i=i: delete_chat_row(i, cur, own), [current, owned], common)
         for i in range(MAX_FILE_ROWS):
             file_del[i].click(lambda cur, own, i=i: remove_file_row(i, cur, own), [current, owned], common)
-        index_btn.click(index_files, [files, current, owned], [*common, files])
+        # Index as soon as files are uploaded, then clear the upload box.
+        files.upload(index_files, [files, current, owned], [*common, files])
         ask_btn.click(respond, [question, current, owned], [*common, question])
         question.submit(respond, [question, current, owned], [*common, question])
+        chatbot.example_select(ask_example, [current, owned], [*common, question])
     return demo
