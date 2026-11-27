@@ -1,6 +1,10 @@
+# Local LLM (default):  docker compose --profile ollama up --build
+# Groq instead:         LLM_PROVIDER=groq GROQ_API_KEY=... docker compose up --build   (no Ollama containers)
+# (Setting COMPOSE_PROFILES / LLM_PROVIDER / GROQ_API_KEY in .env works too.)
 services:
   ollama:
     image: ollama/ollama:latest
+    profiles: ["ollama"]
     volumes:
       - ollama_data:/root/.ollama
     healthcheck:
@@ -21,6 +25,7 @@ services:
   # One-shot job: pulls the LLM into the ollama volume, then exits.
   ollama-pull:
     image: ollama/ollama:latest
+    profiles: ["ollama"]
     depends_on:
       ollama:
         condition: service_healthy
@@ -34,6 +39,9 @@ services:
     ports:
       - "${PORT:-7860}:7860"
     environment:
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-qwen/qwen3.8-27b}
       - OLLAMA_URL=http://ollama:11434
       - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:3b}
       - USE_RERANKER=${USE_RERANKER:-true}
@@ -42,6 +50,7 @@ services:
     depends_on:
       ollama-pull:
         condition: service_completed_successfully
+        required: false  # not started when using Groq
     restart: unless-stopped
 
 volumes:

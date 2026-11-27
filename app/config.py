@@ -56,11 +56,21 @@ TOP_K = int(os.getenv("TOP_K", "5"))  # chunks sent to the LLM (after reranking)
 # For broad questions (summary / review / "is it good?") the whole document is sent, up to this many characters.
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "12000"))
 
-# LLM (Ollama)
+# LLM: "ollama" (local, default) or "groq" (hosted API, free tier; needs GROQ_API_KEY)
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "1024"))  # longest answer the model may write
+
+# Groq (OpenAI-compatible API)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_URL = os.getenv("GROQ_URL", "https://api.groq.com/openai/v1").rstrip("/")
+GROQ_TIMEOUT = int(os.getenv("GROQ_TIMEOUT", "60"))
+
+# Ollama
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "300"))
-LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
 LLM_NUM_CTX = int(os.getenv("LLM_NUM_CTX", "8192"))
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".docx"}

@@ -13,7 +13,7 @@ from app.chunker import chunk_documents
 from app.citations import CITE_RE, cited_numbers, fix_citations
 from app.document_loader import load_document
 from app.embedder import Embedder
-from app.llm import NOT_FOUND, OllamaLLM
+from app.llm import NOT_FOUND, get_llm
 from app.reranker import Reranker
 from app.vector_store import VectorStore
 
@@ -48,7 +48,7 @@ class RAGPipeline:
     def __init__(self):
         self.embedder = Embedder()
         self.reranker = Reranker() if config.USE_RERANKER else None
-        self.llm = OllamaLLM()
+        self.llm = get_llm()
         self._stores: dict[str, VectorStore] = {}
         self._lock = threading.Lock()
 

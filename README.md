@@ -15,7 +15,7 @@ Ask questions about your PDFs, Word docs and text files. Answers are grounded in
 ```
 upload ──► document_loader ──► chunker ──► embedder ──► vector_store (Chroma)
                                                               │
-question ──► embedder ──► vector_store.search (top 20) ──► reranker (top 5) ──► llm (Ollama) ──► citations check ──► answer + [n]
+question ──► embedder ──► vector_store.search (top 20) ──► reranker (top 5) ──► llm (Ollama or Groq) ──► citations check ──► answer + [n]
 ```
 
 **Two kinds of question:**
@@ -29,7 +29,7 @@ question ──► embedder ──► vector_store.search (top 20) ──► rer
 | `app/embedder.py` | `BAAI/bge-small-en-v1.5` sentence embeddings |
 | `app/vector_store.py` | Persistent ChromaDB, one collection per chat, in `data/chroma` |
 | `app/reranker.py` | Cross-encoder `ms-marco-MiniLM-L-6-v2` (optional, `USE_RERANKER`) |
-| `app/llm.py` | Ollama chat API with a strict "answer only from context + cite" prompt |
+| `app/llm.py` | LLM with a strict "answer only from context + cite" prompt: local Ollama or hosted Groq (`LLM_PROVIDER`) |
 | `app/citations.py` | Checks every `[n]` in the answer against the passages and fixes wrong source numbers |
 | `app/chat_store.py` | Chats + message history in SQLite |
 | `app/rag_pipeline.py` | Wires everything together, per chat (`ingest`, `ask`, `delete_chat`) |
@@ -53,14 +53,39 @@ python -m app.main              # http://localhost:7860
 
 Change the port with `PORT=9000 python -m app.main`. All settings are in `.env.example`.
 
+## Choosing the LLM: Ollama (local) or Groq (cloud)
+
+Set `LLM_PROVIDER` in `.env`:
+
+| | `LLM_PROVIDER=ollama` (default) | `LLM_PROVIDER=groq` |
+|---|---|---|
+| Runs | on your machine | on Groq's servers (free tier) |
+| Needs | Ollama + a pulled model (~2 GB, ~4 GB RAM) | a free API key, internet |
+| Speed / quality | slow on CPU, 3B model | fast, 27B model |
+| Privacy | documents never leave the machine | question + relevant document text are sent to Groq |
+| Good for | local use, private files | deploying to a small cloud server |
+
+**Using Groq:**
+1. Sign up at https://console.groq.com and create a key under **API Keys** (no credit card).
+2. Copy `.env.example` to `.env` and set:
+   ```
+   LLM_PROVIDER=groq
+   GROQ_API_KEY=gsk_...
+   GROQ_MODEL=qwen/qwen3.8-27b
+   ```
+3. Restart the app and open http://localhost:7860/api/health. `"model_available": true` means it's working; if the model isn't available, the response lists the models your key can use.
+
+The free tier is rate-limited (roughly tens of requests per minute and about a thousand per day, per model). The app waits and retries briefly when the limit is hit, then shows "rate limit reached". Never commit `.env`; it's in `.gitignore`.
+
 ## Run with Docker
 
 ```bash
-docker compose up --build
+docker compose --profile ollama up --build                      # local Ollama
+LLM_PROVIDER=groq GROQ_API_KEY=gsk_... docker compose up --build    # Groq: no Ollama containers
 ```
 
-This starts Ollama, pulls the model once (`OLLAMA_MODEL`, default `qwen2.5:3b`) and serves the app at http://localhost:7860. Uploaded files and the index persist in `./data`.
-For an NVIDIA GPU, uncomment the `deploy:` block in `docker-compose.yml`. A bigger model works too: `OLLAMA_MODEL=llama3.1:8b docker compose up`.
+(You can put `COMPOSE_PROFILES`, `LLM_PROVIDER` and `GROQ_API_KEY` in `.env` instead.) With the `ollama` profile, Compose starts Ollama, pulls the model once (`OLLAMA_MODEL`, default `qwen2.5:3b`) and serves the app at http://localhost:7860. Uploaded files and the index persist in `./data`.
+For an NVIDIA GPU, uncomment the `deploy:` block in `docker-compose.yml`. A bigger model works too: `OLLAMA_MODEL=llama3.1:8b docker compose --profile ollama up`.
 
 ## Public URL
 

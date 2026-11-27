@@ -12,7 +12,10 @@ import numpy as np
 
 CITE_RE = re.compile(r"\s*\[(\d+)\]")
 MULTI_CITE_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)+)\]")
-SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+ALT_CITE_RE = re.compile(r"【\s*(\d+)\s*】|\[\^(\d+)\]")
+# Split after . ! ? only when the next sentence starts like one, so "M.Sc. in Data Science" stays whole.
+SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[*_-])")
+HEADING_RE = re.compile(r"^(#+\s.*|\*\*[^*]+\*\*:?|__[^_]+__:?)$")  # "## Skills", "**Skills & Projects**"
 MIN_SENTENCE_CHARS = 20  # skip headings / fragments like "Strengths:"
 ADD_CITATION_MIN_SIM = 0.62  # meaning-similarity an uncited sentence needs to get a citation (opinions score lower)
 ADD_CITATION_MIN_OVERLAP = 0.5  # ...or this share of its keywords found in one passage (names, numbers)
@@ -51,6 +54,8 @@ def _with_citation(text: str, nums: list[int]) -> str:
 def fix_citations(answer: str, contexts: list[dict], embedder) -> str:
     if not contexts or not answer.strip():
         return answer
+    # Some models write "【1】" or "[^1]"; normalise to "[1]".
+    answer = ALT_CITE_RE.sub(lambda m: f"[{m.group(1) or m.group(2)}]", answer)
     # Normalise "[1, 2]" / "[1,2,3]" to "[1][2]" so they are recognised as citations.
     answer = MULTI_CITE_RE.sub(lambda m: "".join(f"[{n.strip()}]" for n in m.group(1).split(",")), answer)
 
@@ -60,7 +65,7 @@ def fix_citations(answer: str, contexts: list[dict], embedder) -> str:
     cleaned = [CITE_RE.sub("", s).strip() for s in sentences]
     original = [[int(n) for n in CITE_RE.findall(s)] for s in sentences]
 
-    to_check = [i for i, c in enumerate(cleaned) if len(c) >= MIN_SENTENCE_CHARS]
+    to_check = [i for i, c in enumerate(cleaned) if len(c) >= MIN_SENTENCE_CHARS and not HEADING_RE.match(c)]
     if not to_check:
         return answer
 

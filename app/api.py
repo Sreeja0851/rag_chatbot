@@ -10,7 +10,7 @@ from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from app import chat_store, config
-from app.llm import LLMError, OllamaLLM
+from app.llm import LLMError, get_llm
 from app.rag_pipeline import ChatNotFound, get_pipeline
 
 router = APIRouter(prefix="/api", tags=["Document QA"])
@@ -134,5 +134,5 @@ def ask(chat_id: str, req: AskRequest):
 
 @router.get("/health")
 def health():
-    """Liveness check plus Ollama status. Does not load the ML models."""
-    return {"status": "ok", "ollama": OllamaLLM().health()}
+    """Liveness check plus LLM status (Ollama or Groq). Does not load the ML models."""
+    return {"status": "ok", "llm": get_llm().health()}

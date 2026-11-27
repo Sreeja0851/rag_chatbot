@@ -1,7 +1,15 @@
-"""LLM: generates an answer grounded in the retrieved chunks, using Ollama."""
+"""LLM: generates an answer grounded in the retrieved chunks.
+
+Two interchangeable backends, picked with LLM_PROVIDER:
+  - "ollama": local model via Ollama (default, no internet needed)
+  - "groq":   hosted model via Groq's OpenAI-compatible API (free tier, needs GROQ_API_KEY)
+"""
+import re
+import time
+
 import requests
 
-from app.config import LLM_NUM_CTX, LLM_TEMPERATURE, OLLAMA_MODEL, OLLAMA_TIMEOUT, OLLAMA_URL
+from app import config
 
 NOT_FOUND = "I couldn't find the answer in the provided documents."
 
@@ -55,8 +63,24 @@ def format_context(contexts: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
+def build_messages(
+    question: str, contexts: list[dict], analysis: bool = False, history: list[dict] | None = None
+) -> list[dict]:
+    """Chat messages: system prompt, earlier turns of this chat (for follow-ups), then context + question."""
+    user_msg = f"Context:\n{format_context(contexts)}\n\nQuestion: {question}\n\nAnswer (with citations):"
+    return [
+        {"role": "system", "content": ANALYSIS_PROMPT if analysis else SYSTEM_PROMPT},
+        *(history or []),
+        {"role": "user", "content": user_msg},
+    ]
+
+
 class OllamaLLM:
-    def __init__(self, base_url: str = OLLAMA_URL, model: str = OLLAMA_MODEL, timeout: int = OLLAMA_TIMEOUT):
+    """Local model through Ollama's /api/chat."""
+
+    provider = "ollama"
+
+    def __init__(self, base_url: str = config.OLLAMA_URL, model: str = config.OLLAMA_MODEL, timeout: int = config.OLLAMA_TIMEOUT):
         self.base_url = base_url
         self.model = model
         self.timeout = timeout
@@ -65,16 +89,11 @@ class OllamaLLM:
         self, question: str, contexts: list[dict], analysis: bool = False, history: list[dict] | None = None
     ) -> str:
         """history: earlier [{"role", "content"}] messages of this chat, for follow-up questions."""
-        user_msg = f"Context:\n{format_context(contexts)}\n\nQuestion: {question}\n\nAnswer (with citations):"
         payload = {
             "model": self.model,
-            "messages": [
-                {"role": "system", "content": ANALYSIS_PROMPT if analysis else SYSTEM_PROMPT},
-                *(history or []),
-                {"role": "user", "content": user_msg},
-            ],
+            "messages": build_messages(question, contexts, analysis, history),
             "stream": False,
-            "options": {"temperature": LLM_TEMPERATURE, "num_ctx": LLM_NUM_CTX},
+            "options": {"temperature": config.LLM_TEMPERATURE, "num_ctx": config.LLM_NUM_CTX},
         }
         try:
             resp = requests.post(f"{self.base_url}/api/chat", json=payload, timeout=self.timeout)
@@ -86,11 +105,87 @@ class OllamaLLM:
 
     def health(self) -> dict:
         """Check that Ollama is reachable and the model has been pulled."""
+        info = {"provider": self.provider, "model": self.model}
         try:
             resp = requests.get(f"{self.base_url}/api/tags", timeout=5)
             resp.raise_for_status()
             names = {m["name"] for m in resp.json().get("models", [])}
             model_ok = self.model in names or f"{self.model}:latest" in names
-            return {"reachable": True, "model": self.model, "model_available": model_ok}
+            return {**info, "reachable": True, "model_available": model_ok}
         except requests.RequestException as e:
-            return {"reachable": False, "model": self.model, "model_available": False, "error": str(e)}
+            return {**info, "reachable": False, "model_available": False, "error": str(e)}
+
+
+class GroqLLM:
+    """Hosted model through Groq's OpenAI-compatible /chat/completions."""
+
+    provider = "groq"
+    MAX_RETRIES = 2  # extra attempts when the free-tier rate limit is hit
+
+    def __init__(self, api_key: str = config.GROQ_API_KEY, model: str = config.GROQ_MODEL,
+                 base_url: str = config.GROQ_URL, timeout: int = config.GROQ_TIMEOUT):
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url
+        self.timeout = timeout
+
+    def _headers(self) -> dict:
+        if not self.api_key:
+            raise LLMError("GROQ_API_KEY is not set. Create a key at https://console.groq.com/keys and put it in .env.")
+        return {"Authorization": f"Bearer {self.api_key}"}
+
+    def generate(
+        self, question: str, contexts: list[dict], analysis: bool = False, history: list[dict] | None = None
+    ) -> str:
+        payload = {
+            "model": self.model,
+            "messages": build_messages(question, contexts, analysis, history),
+            "temperature": config.LLM_TEMPERATURE,
+            "max_tokens": config.LLM_MAX_TOKENS,
+        }
+        headers = self._headers()
+        for attempt in range(self.MAX_RETRIES + 1):
+            try:
+                resp = requests.post(f"{self.base_url}/chat/completions", json=payload, headers=headers, timeout=self.timeout)
+            except requests.RequestException as e:
+                raise LLMError(f"Could not reach Groq: {e}") from e
+            if resp.status_code == 429 and attempt < self.MAX_RETRIES:
+                # Free-tier rate limit: wait as long as Groq asks (capped), then retry.
+                wait = min(float(resp.headers.get("retry-after", 5) or 5), 20)
+                time.sleep(wait)
+                continue
+            break
+        if resp.status_code == 429:
+            raise LLMError("Groq free-tier rate limit reached. Wait a minute and try again.")
+        if resp.status_code in (401, 403):
+            raise LLMError("Groq rejected the API key. Check GROQ_API_KEY in .env.")
+        if resp.status_code == 404 or "model_not_found" in resp.text:
+            raise LLMError(f"Groq model '{self.model}' is not available. See /api/health for the models your key can use.")
+        if resp.status_code != 200:
+            raise LLMError(f"Groq error {resp.status_code}: {resp.text[:300]}")
+        content = resp.json()["choices"][0]["message"]["content"] or ""
+        # Reasoning models may include their thinking; keep only the final answer.
+        return re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+
+    def health(self) -> dict:
+        """Check the API key works and the chosen model exists."""
+        info = {"provider": self.provider, "model": self.model}
+        if not self.api_key:
+            return {**info, "reachable": False, "model_available": False, "error": "GROQ_API_KEY is not set"}
+        try:
+            resp = requests.get(f"{self.base_url}/models", headers=self._headers(), timeout=10)
+            resp.raise_for_status()
+            names = sorted(m["id"] for m in resp.json().get("data", []))
+            ok = self.model in names
+            return {**info, "reachable": True, "model_available": ok, **({} if ok else {"available_models": names})}
+        except requests.RequestException as e:
+            return {**info, "reachable": False, "model_available": False, "error": str(e)}
+
+
+def get_llm():
+    """The LLM backend chosen by LLM_PROVIDER."""
+    if config.LLM_PROVIDER == "groq":
+        return GroqLLM()
+    if config.LLM_PROVIDER == "ollama":
+        return OllamaLLM()
+    raise ValueError(f"Unknown LLM_PROVIDER '{config.LLM_PROVIDER}' (use 'ollama' or 'groq').")
