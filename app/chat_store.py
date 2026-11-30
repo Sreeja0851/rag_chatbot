@@ -94,10 +94,30 @@ def init_db() -> None:
         )""",
         "CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id)",
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        # How long each file took to upload (browser -> server) and to index (shown next to the file name).
+        f"""CREATE TABLE IF NOT EXISTS file_stats (
+            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+            source TEXT NOT NULL,
+            index_seconds {real} NOT NULL,
+            upload_seconds {real},
+            processing_seconds {real},
+            PRIMARY KEY (chat_id, source)
+        )""",
     ]
     with _conn() as con:
         for sql in statements:
             con.execute(sql)
+    # Databases created by an earlier version lack this column.
+    _add_column_if_missing("file_stats", "upload_seconds", real)
+    _add_column_if_missing("file_stats", "processing_seconds", real)
+
+
+def _add_column_if_missing(table: str, column: str, col_type: str) -> None:
+    with _conn() as con:
+        if IS_POSTGRES:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {col_type}")
+        elif column not in {r["name"] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
 
 def create_chat(title: str = DEFAULT_TITLE) -> dict:
@@ -172,6 +192,45 @@ def get_messages(chat_id: str) -> list[dict]:
         }
         for r in rows
     ]
+
+
+def set_file_times(chat_id: str, source: str, index_seconds: float, upload_seconds: float | None = None) -> None:
+    """Times for a freshly indexed file. processing_seconds is filled in later by the web UI."""
+    with _conn() as con:
+        con.execute(
+            "INSERT INTO file_stats (chat_id, source, index_seconds, upload_seconds, processing_seconds) "
+            "VALUES (?, ?, ?, ?, NULL) "
+            "ON CONFLICT (chat_id, source) DO UPDATE SET index_seconds = excluded.index_seconds, "
+            "upload_seconds = excluded.upload_seconds, processing_seconds = NULL",
+            (chat_id, source, index_seconds, upload_seconds),
+        )
+
+
+def set_processing_time(chat_id: str, source: str, processing_seconds: float) -> None:
+    """Full server time for a file: indexing plus saving it and refreshing the page."""
+    with _conn() as con:
+        con.execute(
+            "UPDATE file_stats SET processing_seconds = ? WHERE chat_id = ? AND source = ?",
+            (processing_seconds, chat_id, source),
+        )
+
+
+def get_file_times(chat_id: str) -> dict[str, dict]:
+    """{file name: {"upload", "index", "processing"}} in seconds (None when unknown) for one chat."""
+    with _conn() as con:
+        rows = con.execute(
+            "SELECT source, index_seconds, upload_seconds, processing_seconds FROM file_stats WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchall()
+    return {
+        r["source"]: {"upload": r["upload_seconds"], "index": r["index_seconds"], "processing": r["processing_seconds"]}
+        for r in rows
+    }
+
+
+def delete_file_times(chat_id: str, source: str) -> None:
+    with _conn() as con:
+        con.execute("DELETE FROM file_stats WHERE chat_id = ? AND source = ?", (chat_id, source))
 
 
 def browser_secret() -> str:

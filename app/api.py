@@ -104,9 +104,9 @@ def upload(chat_id: str, files: list[UploadFile] = File(...)):
 
 @router.get("/chats/{chat_id}/documents")
 def list_documents(chat_id: str):
-    """Files in this chat with their chunk counts."""
+    """Files in this chat: chunk counts, plus details with how long each took to index."""
     _require_chat(chat_id)
-    return {"documents": get_pipeline().documents(chat_id)}
+    return {"documents": get_pipeline().documents(chat_id), "details": get_pipeline().document_details(chat_id)}
 
 
 @router.delete("/chats/{chat_id}/documents/{name}")

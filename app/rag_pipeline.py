@@ -6,6 +6,7 @@ question only ever searches the files uploaded to that chat.
 import re
 import shutil
 import threading
+import time
 from pathlib import Path
 
 from app import chat_store, config
@@ -34,6 +35,24 @@ FOLLOWUP_RE = re.compile(
     r"\b(he|she|they|him|her|his|hers|them|their|it|its|this|that|these|those|there|same|above|more|else)\b",
     re.IGNORECASE,
 )
+
+
+def timing(upload_seconds: float | None, index_seconds: float | None, processing_seconds: float | None = None) -> dict:
+    """All times for one file, in seconds (None = unknown).
+
+    upload:     browser -> server (measured in the web UI)
+    index:      reading, chunking, embedding and storing the file
+    processing: all server work for the file (indexing + saving + refreshing the page); web UI only
+    total:      upload + processing (or + index when processing is unknown)
+    """
+    server = processing_seconds if processing_seconds is not None else index_seconds
+    known = [t for t in (upload_seconds, server) if t is not None]
+    return {
+        "upload_seconds": upload_seconds,
+        "index_seconds": index_seconds,
+        "processing_seconds": processing_seconds,
+        "total_seconds": round(sum(known), 2) if known else None,
+    }
 
 
 class ChatNotFound(KeyError):
@@ -88,10 +107,14 @@ class RAGPipeline:
         return path
 
     # ---------- files ----------
-    def ingest(self, chat_id: str, file_path: str | Path) -> dict:
-        """Index one file into a chat. A file with the same name in that chat is replaced."""
+    def ingest(self, chat_id: str, file_path: str | Path, upload_seconds: float | None = None) -> dict:
+        """Index one file into a chat. A file with the same name in that chat is replaced.
+
+        upload_seconds: how long the browser took to send the file (measured in the web UI), if known.
+        """
         store = self.store_for(chat_id)
         file_path = Path(file_path)
+        started = time.perf_counter()
         pages = load_document(file_path)
         chunks = chunk_documents(pages)
         if not chunks:
@@ -100,21 +123,36 @@ class RAGPipeline:
         replaced = file_path.name in store.list_sources()
         store.delete_source(file_path.name)
         store.add(chunks, embeddings)
+        index_seconds = round(time.perf_counter() - started, 2)
+        upload_seconds = round(upload_seconds, 2) if upload_seconds is not None else None
+        chat_store.set_file_times(chat_id, file_path.name, index_seconds, upload_seconds)
         chat_store.touch(chat_id)
         # Name an untitled chat after its first file.
         chat = chat_store.get_chat(chat_id)
         if chat and chat["title"] == chat_store.DEFAULT_TITLE:
             chat_store.rename_chat(chat_id, file_path.name)
-        return {"source": file_path.name, "pages": len(pages), "chunks": len(chunks), "replaced": replaced}
+        return {"source": file_path.name, "pages": len(pages), "chunks": len(chunks), "replaced": replaced,
+                **timing(upload_seconds, index_seconds)}
 
     def documents(self, chat_id: str) -> dict[str, int]:
         return self.store_for(chat_id).list_sources()
+
+    def document_details(self, chat_id: str) -> list[dict]:
+        """[{name, chunks, upload_seconds, index_seconds, processing_seconds, total_seconds}] for this chat's files.
+        Times are None when unknown (files indexed before timing existed; upload time for API uploads)."""
+        times = chat_store.get_file_times(chat_id)
+        details = []
+        for name, chunks in self.documents(chat_id).items():
+            t = times.get(name, {})
+            details.append({"name": name, "chunks": chunks, **timing(t.get("upload"), t.get("index"), t.get("processing"))})
+        return details
 
     def delete_document(self, chat_id: str, name: str) -> bool:
         store = self.store_for(chat_id)
         if name not in store.list_sources():
             return False
         store.delete_source(name)
+        chat_store.delete_file_times(chat_id, name)
         (self.upload_dir(chat_id) / Path(name).name).unlink(missing_ok=True)
         # If the chat was named after this file, rename it after a remaining file.
         chat = chat_store.get_chat(chat_id)

@@ -7,15 +7,47 @@ The sidebar chat rows and the file rows are a fixed pool of pre-built components
 that are shown/hidden, not created on the fly. Their click handlers therefore exist
 from startup and keep working after a server restart, even in a tab left open.
 """
+import json
+import time
 from pathlib import Path
 
 import gradio as gr
 
 from app import chat_store, config
 from app.api import save_upload
-from app.rag_pipeline import get_pipeline
+from app.rag_pipeline import get_pipeline, timing
 
 EMPTY_HINT = "### New chat"
+
+# Added to the page <head>. Times how long the browser takes to send files to the server
+# (Gradio posts them to /gradio_api/upload). Only the browser can measure this: a proxy in
+# front of the server (e.g. Render) may receive the whole file before the server sees it.
+# When several files go in one request, the time is split between them by file size.
+UPLOAD_TIMER_JS = """
+<script>
+(() => {
+  const originalFetch = window.fetch;
+  window.__docqaUploadTimes = {};
+  window.fetch = async function (input, init) {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    const body = init && init.body;
+    if (!url.includes("/gradio_api/upload?") || !(body instanceof FormData)) {
+      return originalFetch.apply(this, arguments);
+    }
+    const files = body.getAll("files").filter((f) => f instanceof File);
+    const start = performance.now();
+    const response = await originalFetch.apply(this, arguments);
+    const seconds = (performance.now() - start) / 1000;
+    const totalSize = files.reduce((sum, f) => sum + f.size, 0) || 1;
+    files.forEach((f) => { window.__docqaUploadTimes[f.name] = seconds * f.size / totalSize; });
+    return response;
+  };
+})();
+</script>
+"""
+
+# Runs in the browser when an upload finishes: hands the measured upload times to index_files.
+SEND_UPLOAD_TIMES_JS = "(files, current, owned, _t) => [files, current, owned, JSON.stringify(window.__docqaUploadTimes || {})]"
 
 # Shown inside the empty chat box (like the start screen of ChatGPT / Gemini).
 WELCOME = """
@@ -71,10 +103,41 @@ def _chats(owned: list[str]) -> list[dict]:
     return chat_store.list_chats(owned)[:MAX_CHAT_ROWS]
 
 
-def _docs(chat_id: str | None) -> list[tuple[str, int]]:
+def _docs(chat_id: str | None) -> list[dict]:
     if not chat_id or chat_store.get_chat(chat_id) is None:
         return []
-    return list(get_pipeline().documents(chat_id).items())[:MAX_FILE_ROWS]
+    return get_pipeline().document_details(chat_id)[:MAX_FILE_ROWS]
+
+
+def _fmt_seconds(seconds: float) -> str:
+    if seconds < 0.05:
+        return "<0.1s"
+    return f"{seconds:.1f}s" if seconds < 60 else f"{int(seconds // 60)}m {round(seconds % 60)}s"
+
+
+def _timing_text(t: dict) -> str:
+    """'⬆ 0.8s upload + ⚙ 9.4s processing = ⏱ 10.2s total' (only the parts that are known).
+
+    Processing is all the server's work for the file (indexing + saving + refreshing the page),
+    so the total matches how long the user actually waited. Files from before processing was
+    measured (or uploaded through the API) show their indexing time instead.
+    """
+    up, idx, proc, total = (t.get(k) for k in ("upload_seconds", "index_seconds", "processing_seconds", "total_seconds"))
+    if proc is not None:
+        server = f"⚙ {_fmt_seconds(proc)} processing"
+    elif idx is not None:
+        server = f"⚙ {_fmt_seconds(idx)} indexing"
+    else:
+        return ""
+    if up is None:
+        return server
+    return f"⬆ {_fmt_seconds(up)} upload + {server} = ⏱ {_fmt_seconds(total)} total"
+
+
+def _file_label(d: dict) -> str:
+    chunks = f"{d['chunks']} chunk{'' if d['chunks'] == 1 else 's'}"
+    timing = _timing_text(d)
+    return f"📄 **{d['name']}**  <small>({chunks})</small>" + (f"<br><small>{timing}</small>" if timing else "")
 
 
 def _format_citations(citations: list[dict]) -> str:
@@ -129,13 +192,12 @@ def _sidebar_updates(owned: list[str], selected: str | None) -> list:
     return updates
 
 
-def _file_updates(chat_id: str | None) -> list:
-    docs = _docs(chat_id)
+def _file_updates(chat_id: str | None, docs: list[dict] | None = None) -> list:
+    docs = _docs(chat_id) if docs is None else docs
     updates = [gr.Markdown(visible=not docs)]
     for i in range(MAX_FILE_ROWS):
         if i < len(docs):
-            name, n = docs[i]
-            updates += [gr.Row(visible=True), gr.Markdown(f"📄 {name}  <small>({n} chunk{'' if n == 1 else 's'})</small>")]
+            updates += [gr.Row(visible=True), gr.Markdown(_file_label(docs[i]))]
         else:
             updates += [gr.Row(visible=False), gr.Markdown()]
     return updates
@@ -210,30 +272,50 @@ def remove_file_row(i, chat_id, owned):
     docs = _docs(chat_id)
     status = ""
     if i < len(docs):
-        name = docs[i][0]
+        name = docs[i]["name"]
         get_pipeline().delete_document(chat_id, name)
         status = f"🗑️ Removed **{name}**"
     return _all(chat_id, owned, status)
 
 
-def index_files(files, chat_id, owned):
+def index_files(files, chat_id, owned, upload_times_json="{}"):
     if not files:
         owned = _owned(owned)
         return *_all(_current(chat_id, owned), owned, "Select one or more files first."), gr.skip()
+    started = time.perf_counter()  # everything from here until the page is ready counts as processing
     chat_id, owned = _ensure_chat(chat_id, owned)
     pipeline = get_pipeline()
-    lines = []
+    try:
+        upload_times = {k: float(v) for k, v in json.loads(upload_times_json or "{}").items()}
+    except (ValueError, TypeError, AttributeError):
+        upload_times = {}
+    lines, indexed = [], []
     for f in files:
         path = Path(f if isinstance(f, str) else f.name)
         try:
             with open(path, "rb") as src:
                 dest = save_upload(path.name, src, pipeline.upload_dir(chat_id))
-            r = pipeline.ingest(chat_id, dest)
-            icon = "🔁 Replaced" if r["replaced"] else "✅"
-            lines.append(f"{icon} **{r['source']}** indexed ({r['chunks']} chunk{'' if r['chunks'] == 1 else 's'}, {r['pages']} page(s))")
+            r = pipeline.ingest(chat_id, dest, upload_seconds=upload_times.get(path.name))
+            indexed.append(r)
+            # Short confirmation only; chunks and timings are shown once, in the file list.
+            lines.append(f"{'🔁' if r['replaced'] else '✅'} **{r['source']}** {'replaced' if r['replaced'] else 'added'}")
         except Exception as e:
             lines.append(f"❌ **{path.name}**: {e}")
-    return *_all(chat_id, owned, "\n\n".join(lines)), None
+
+    # Build the page, then stop the clock so the refresh (DB / vector-store calls) is included.
+    view = (owned, chat_id, "\n\n".join(lines), *_chat_view(chat_id), *_sidebar_updates(owned, chat_id))
+    docs = _docs(chat_id)
+    elapsed = time.perf_counter() - started
+    if indexed:
+        # Work not tied to one file (saving, refreshing) is shared equally between the files.
+        shared = max(elapsed - sum(r["index_seconds"] for r in indexed), 0) / len(indexed)
+        by_name = {d["name"]: d for d in docs}
+        for r in indexed:
+            processing = round(r["index_seconds"] + shared, 2)
+            chat_store.set_processing_time(chat_id, r["source"], processing)
+            if r["source"] in by_name:
+                by_name[r["source"]].update(timing(r["upload_seconds"], r["index_seconds"], processing))
+    return *view, *_file_updates(chat_id, docs), None
 
 
 def respond(message, chat_id, owned):
@@ -324,7 +406,8 @@ def build_ui() -> gr.Blocks:
         for i in range(MAX_FILE_ROWS):
             file_del[i].click(lambda cur, own, i=i: remove_file_row(i, cur, own), [current, owned], common)
         # Index as soon as files are uploaded, then clear the upload box.
-        files.upload(index_files, [files, current, owned], [*common, files])
+        upload_times = gr.Textbox(visible=False)  # filled in the browser by SEND_UPLOAD_TIMES_JS
+        files.upload(index_files, [files, current, owned, upload_times], [*common, files], js=SEND_UPLOAD_TIMES_JS)
         ask_btn.click(respond, [question, current, owned], [*common, question])
         question.submit(respond, [question, current, owned], [*common, question])
         chatbot.example_select(ask_example, [current, owned], [*common, question])
