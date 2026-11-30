@@ -258,8 +258,9 @@ def ask_example(chat_id, owned, evt: gr.SelectData):
 def build_ui() -> gr.Blocks:
     with gr.Blocks(title="Document QA Bot") as demo:
         # Both live in the browser (encrypted with a fixed key), so they survive server restarts.
-        owned = gr.BrowserState([], storage_key="docqa_chat_ids", secret=config.BROWSER_SECRET)
-        current = gr.BrowserState(None, storage_key="docqa_current_chat", secret=config.BROWSER_SECRET)
+        secret = chat_store.browser_secret()
+        owned = gr.BrowserState([], storage_key="docqa_chat_ids", secret=secret)
+        current = gr.BrowserState(None, storage_key="docqa_current_chat", secret=secret)
 
         chat_rows, chat_open, chat_del = [], [], []
         file_rows, file_names, file_del = [], [], []

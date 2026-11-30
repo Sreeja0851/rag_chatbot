@@ -15,7 +15,7 @@ from app.document_loader import load_document
 from app.embedder import Embedder
 from app.llm import NOT_FOUND, get_llm
 from app.reranker import Reranker
-from app.vector_store import VectorStore
+from app.vector_store import VectorStore, open_store
 
 HISTORY_TURNS = 3  # previous question/answer pairs sent to the LLM for follow-up questions
 NO_FILES = "This chat has no files yet. Upload a file to start asking questions."
@@ -78,7 +78,7 @@ class RAGPipeline:
             raise ChatNotFound(chat_id)
         with self._lock:
             if chat_id not in self._stores:
-                self._stores[chat_id] = VectorStore(f"chat_{chat_id}")
+                self._stores[chat_id] = open_store(f"chat_{chat_id}")
             return self._stores[chat_id]
 
     @staticmethod

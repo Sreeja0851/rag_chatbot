@@ -1,53 +1,103 @@
 """Chat sessions: each chat has a title, a message history and its own set of files.
 
-Chats and messages are kept in a small SQLite database (data/chats.db).
-A chat's files live in their own vector collection (see rag_pipeline.store_for).
+Storage:
+  - DATABASE_URL set (postgresql://...)  -> Postgres, e.g. a free Neon / Supabase database.
+    Use this on hosts with a temporary disk (Render free tier), so chats survive restarts.
+  - otherwise                             -> SQLite file data/chats.db (local use).
+
+A chat's files live in the vector store (see rag_pipeline.store_for).
 """
 import json
-import sqlite3
+import secrets
+import threading
 import time
 import uuid
 from contextlib import contextmanager
 
-from app.config import CHATS_DB
+from app import config
 
 DEFAULT_TITLE = "New chat"
+IS_POSTGRES = config.DATABASE_URL.startswith(("postgres://", "postgresql://"))
+
+_pool = None
+_pool_lock = threading.Lock()
+
+
+def _get_pool():
+    """One shared Postgres connection pool (opening a new TLS connection per query is slow)."""
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                from psycopg.rows import dict_row
+                from psycopg_pool import ConnectionPool
+
+                _pool = ConnectionPool(
+                    config.DATABASE_URL,
+                    min_size=1,
+                    max_size=5,
+                    kwargs={"row_factory": dict_row, "autocommit": False},
+                    check=ConnectionPool.check_connection,  # hosted DBs drop idle connections
+                    open=True,
+                )
+    return _pool
+
+
+class _Conn:
+    """Tiny wrapper so the same SQL (with ? placeholders) runs on SQLite and Postgres."""
+
+    def __init__(self, con):
+        self.con = con
+
+    def execute(self, sql: str, params: tuple | list = ()):
+        if IS_POSTGRES:
+            sql = sql.replace("?", "%s")
+        return self.con.execute(sql, params)
 
 
 @contextmanager
 def _conn():
-    con = sqlite3.connect(CHATS_DB)
+    if IS_POSTGRES:
+        with _get_pool().connection() as con:  # commits on success, rolls back on error
+            yield _Conn(con)
+        return
+    import sqlite3
+
+    con = sqlite3.connect(config.CHATS_DB)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     try:
-        yield con
+        yield _Conn(con)
         con.commit()
     finally:
         con.close()
 
 
 def init_db() -> None:
+    id_col = "BIGSERIAL PRIMARY KEY" if IS_POSTGRES else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    real = "DOUBLE PRECISION" if IS_POSTGRES else "REAL"
+    statements = [
+        f"""CREATE TABLE IF NOT EXISTS chats (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            created_at {real} NOT NULL,
+            updated_at {real} NOT NULL
+        )""",
+        f"""CREATE TABLE IF NOT EXISTS messages (
+            id {id_col},
+            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            citations_json TEXT,
+            mode TEXT,
+            created_at {real} NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id)",
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    ]
     with _conn() as con:
-        con.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS chats (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                updated_at REAL NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                citations_json TEXT,
-                mode TEXT,
-                created_at REAL NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
-            """
-        )
+        for sql in statements:
+            con.execute(sql)
 
 
 def create_chat(title: str = DEFAULT_TITLE) -> dict:
@@ -122,6 +172,23 @@ def get_messages(chat_id: str) -> list[dict]:
         }
         for r in rows
     ]
+
+
+def browser_secret() -> str:
+    """Key that encrypts each browser's saved chat list. It must stay the same across restarts,
+    so it is kept in the database (BROWSER_SECRET env var overrides it)."""
+    if config.BROWSER_SECRET:
+        return config.BROWSER_SECRET
+    with _conn() as con:
+        row = con.execute("SELECT value FROM settings WHERE key = 'browser_secret'").fetchone()
+        if row:
+            return row["value"]
+        # Keep the key from older versions (stored in a file) so existing browsers keep their chats.
+        legacy = config.DATA_DIR / ".browser_secret"
+        value = legacy.read_text().strip() if legacy.exists() else secrets.token_hex(16)
+        # ON CONFLICT: if another worker saved a key at the same moment, use theirs.
+        con.execute("INSERT INTO settings (key, value) VALUES ('browser_secret', ?) ON CONFLICT (key) DO NOTHING", (value,))
+        return con.execute("SELECT value FROM settings WHERE key = 'browser_secret'").fetchone()["value"]
 
 
 init_db()

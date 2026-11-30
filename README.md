@@ -27,11 +27,11 @@ question ──► embedder ──► vector_store.search (top 20) ──► rer
 | `app/document_loader.py` | Extracts text from PDF (`pypdf`), DOCX (`python-docx`), TXT/MD |
 | `app/chunker.py` | Recursive splitter (~800 chars, 150 overlap), keeps page numbers |
 | `app/embedder.py` | `BAAI/bge-small-en-v1.5` sentence embeddings |
-| `app/vector_store.py` | Persistent ChromaDB, one collection per chat, in `data/chroma` |
+| `app/vector_store.py` | Vectors: local ChromaDB in `data/chroma` (one collection per chat), or Qdrant Cloud if `QDRANT_URL` is set |
 | `app/reranker.py` | Cross-encoder `ms-marco-MiniLM-L-6-v2` (optional, `USE_RERANKER`) |
 | `app/llm.py` | LLM with a strict "answer only from context + cite" prompt: local Ollama or hosted Groq (`LLM_PROVIDER`) |
 | `app/citations.py` | Checks every `[n]` in the answer against the passages and fixes wrong source numbers |
-| `app/chat_store.py` | Chats + message history in SQLite |
+| `app/chat_store.py` | Chats + message history: SQLite in `data/chats.db`, or Postgres if `DATABASE_URL` is set |
 | `app/rag_pipeline.py` | Wires everything together, per chat (`ingest`, `ask`, `delete_chat`) |
 | `app/api.py` | REST API |
 | `app/ui.py` | Gradio web UI |
@@ -86,6 +86,17 @@ LLM_PROVIDER=groq GROQ_API_KEY=gsk_... docker compose up --build    # Groq: no O
 
 (You can put `COMPOSE_PROFILES`, `LLM_PROVIDER` and `GROQ_API_KEY` in `.env` instead.) With the `ollama` profile, Compose starts Ollama, pulls the model once (`OLLAMA_MODEL`, default `qwen2.5:3b`) and serves the app at http://localhost:7860. Uploaded files and the index persist in `./data`.
 For an NVIDIA GPU, uncomment the `deploy:` block in `docker-compose.yml`. A bigger model works too: `OLLAMA_MODEL=llama3.1:8b docker compose --profile ollama up`.
+
+## Deploying to a host with a temporary disk (e.g. Render free tier)
+
+By default chats, messages and indexed documents are saved in `data/`. Many free hosts wipe the disk whenever the app restarts or sleeps, which deletes every chat. To keep them, store them in free hosted databases instead. Set these environment variables on the host:
+
+| Variable | What it stores | Free option |
+|---|---|---|
+| `DATABASE_URL` | chats + messages | [Neon](https://neon.tech) Postgres: copy the connection string (`postgresql://...?sslmode=require`) |
+| `QDRANT_URL`, `QDRANT_API_KEY` | document chunks + vectors | [Qdrant Cloud](https://cloud.qdrant.io) free cluster: copy the cluster URL and an API key |
+
+Tables and the Qdrant collection are created automatically on first use. Leave the variables empty locally to keep using SQLite + Chroma in `data/`. Existing local chats are not copied to the cloud databases.
 
 ## Public URL
 

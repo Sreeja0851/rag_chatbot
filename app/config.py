@@ -25,21 +25,17 @@ CHROMA_DIR = DATA_DIR / "chroma"
 CHATS_DB = DATA_DIR / "chats.db"  # chat list + message history
 
 
-def _browser_secret() -> str:
-    """Key that encrypts each browser's saved chat list. Must stay the same across restarts,
-    otherwise browsers can't read their chat list after the server restarts."""
-    if os.getenv("BROWSER_SECRET"):
-        return os.environ["BROWSER_SECRET"]
-    import secrets
+# Chats + messages: Postgres if set (e.g. free Neon / Supabase), else the SQLite file above.
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
-    path = DATA_DIR / ".browser_secret"
-    if not path.exists():
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_text(secrets.token_hex(16))
-    return path.read_text().strip()
+# Document vectors: Qdrant if set (e.g. free Qdrant Cloud cluster), else local Chroma in CHROMA_DIR.
+QDRANT_URL = os.getenv("QDRANT_URL", "").strip()
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "").strip() or None
+QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "docqa_chunks")
 
-
-BROWSER_SECRET = _browser_secret()
+# Key for the encrypted chat list saved in each browser. Optional: if unset, one is
+# generated once and kept in the database, so it survives restarts.
+BROWSER_SECRET = os.getenv("BROWSER_SECRET", "").strip()
 
 # Chunking
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "800"))
