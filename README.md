@@ -26,9 +26,9 @@ question ──► embedder ──► vector_store.search (top 20) ──► rer
 |---|---|
 | `app/document_loader.py` | Extracts text from PDF (`pypdf`), DOCX (`python-docx`), TXT/MD |
 | `app/chunker.py` | Recursive splitter (~800 chars, 150 overlap), keeps page numbers |
-| `app/embedder.py` | `BAAI/bge-small-en-v1.5` sentence embeddings |
+| `app/embedder.py` | `BAAI/bge-small-en-v1.5` sentence embeddings, run with fastembed (ONNX, no PyTorch) |
 | `app/vector_store.py` | Vectors: local ChromaDB in `data/chroma` (one collection per chat), or Qdrant Cloud if `QDRANT_URL` is set |
-| `app/reranker.py` | Cross-encoder `ms-marco-MiniLM-L-6-v2` (optional, `USE_RERANKER`) |
+| `app/reranker.py` | Cross-encoder `ms-marco-MiniLM-L-6-v2` via fastembed (optional, `USE_RERANKER`) |
 | `app/llm.py` | LLM with a strict "answer only from context + cite" prompt: local Ollama or hosted Groq (`LLM_PROVIDER`) |
 | `app/citations.py` | Checks every `[n]` in the answer against the passages and fixes wrong source numbers |
 | `app/chat_store.py` | Chats + message history: SQLite in `data/chats.db`, or Postgres if `DATABASE_URL` is set |
@@ -42,7 +42,6 @@ question ──► embedder ──► vector_store.search (top 20) ──► rer
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install --index-url https://download.pytorch.org/whl/cpu torch   # optional: smaller CPU-only torch
 pip install -r requirements.txt
 ollama pull qwen2.5:3b          # or any model; set OLLAMA_MODEL to match
 python -m app.main              # http://localhost:7860
@@ -95,6 +94,15 @@ By default chats, messages and indexed documents are saved in `data/`. Many free
 |---|---|---|
 | `DATABASE_URL` | chats + messages | [Neon](https://neon.tech) Postgres: copy the connection string (`postgresql://...?sslmode=require`) |
 | `QDRANT_URL`, `QDRANT_API_KEY` | document chunks + vectors | [Qdrant Cloud](https://cloud.qdrant.io) free cluster: copy the cluster URL and an API key |
+
+**Memory (512 MB free tiers):** the models run on ONNX Runtime, not PyTorch. Measured peak RAM is about 425 MB with the reranker off and about 565 MB with it on, so on a 512 MB instance also set:
+
+```
+USE_RERANKER=false
+MALLOC_ARENA_MAX=2
+```
+
+Optional, on Render without Docker: use `pip install -r requirements.txt && python -c "from app.embedder import Embedder; Embedder()"` as the build command, so the embedding model (~70 MB) is downloaded at build time instead of on the first upload after every restart.
 
 Tables and the Qdrant collection are created automatically on first use. Leave the variables empty locally to keep using SQLite + Chroma in `data/`. Existing local chats are not copied to the cloud databases.
 

@@ -1,10 +1,8 @@
-# For a CPU-only (smaller) torch, install it first:
-#   pip install --index-url https://download.pytorch.org/whl/cpu torch
 fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9
 gradio>=6.0,<7
-sentence-transformers>=3.0
+fastembed>=0.5               # embeddings + reranker on ONNX Runtime (no PyTorch)
 chromadb>=1.0
 pypdf>=5.0
 python-docx>=1.1

@@ -3,22 +3,22 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    HF_HOME=/models \
+    MODEL_CACHE_DIR=/models \
+    MALLOC_ARENA_MAX=2 \
     HOST=0.0.0.0 \
     PORT=7860
 
 WORKDIR /app
 
-# CPU-only torch keeps the image ~2GB smaller than the default CUDA build.
-RUN pip install --index-url https://download.pytorch.org/whl/cpu torch
+# No PyTorch: models run on ONNX Runtime (fastembed), so the app fits in ~512 MB RAM.
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 # Bake the embedding + reranker models into the image so startup is offline and fast.
 ARG EMBED_MODEL=BAAI/bge-small-en-v1.5
-ARG RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
-RUN python -c "from sentence_transformers import SentenceTransformer, CrossEncoder; \
-SentenceTransformer('${EMBED_MODEL}'); CrossEncoder('${RERANK_MODEL}')"
+ARG RERANK_MODEL=Xenova/ms-marco-MiniLM-L-6-v2
+RUN python -c "from fastembed import TextEmbedding; from fastembed.rerank.cross_encoder import TextCrossEncoder; \
+TextEmbedding('${EMBED_MODEL}', cache_dir='/models'); TextCrossEncoder('${RERANK_MODEL}', cache_dir='/models')"
 
 COPY app ./app
 COPY cli.py .
